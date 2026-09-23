@@ -6,18 +6,18 @@
 //
 //   - Optimized SQLite: Automatic configuration with WAL mode, synchronous=NORMAL,
 //     busy timeouts, in-memory temp stores, auto-creation of directories/files,
-//     and connection pooling tailored for SQLite.
+//     2-level hash directory sharding (WithPathSharding), and connection pooling tailored for SQLite.
 //   - Multi-Driver Support: Seamless support for SQLite (both cgo mattn/go-sqlite3 and
 //     pure-Go modernc.org/sqlite), PostgreSQL, MySQL, and Microsoft SQL Server.
-//   - Connection Caching: Built-in thread-safe Cache for managing multiple database
-//     connections with per-key thundering-herd protection, automatic background eviction
-//     of inactive connections, and single-tenant eviction (Delete).
+//   - Connection Caching: Built-in thread-safe Cache with scoped leasing (Use / WithDB),
+//     per-key singleflight error sharing, LRU capacity bounds (WithCapacity),
+//     automatic background eviction of inactive connections, and deferred-closing on deletion.
 //   - Lifecycle Initialization: WithOnInit hook for executing caller-driven schema bootstrap
 //     (e.g., schemagen or custom DDL) safely inside the thundering-herd lock before connections
 //     are returned or cached.
 //   - Robust Transactions: Stateful Transact manager supporting arbitrary levels of nested
 //     transactions via database savepoints with automatic panic recovery.
-//   - DSN & Path Utilities: Helper functions including BuildDSN, DbFilePath, and TableExists.
+//   - DSN & Path Utilities: Helper functions including BuildDSN, DbFilePath, DbFilePathSharded, and TableExists.
 //
 // # Quick Start
 //
@@ -57,20 +57,21 @@
 //
 // # Multi-Tenant Database Caching
 //
-// In multi-tenant systems, the Cache manages multiple tenant database connections efficiently:
+// In multi-tenant systems, the Cache manages multiple tenant database connections safely:
 //
-//	cache := dbx.NewCache(30 * time.Minute)
+//	cache := dbx.NewCache(30 * time.Minute, dbx.WithCapacity(100))
 //	defer cache.Close()
 //
-//	// Get existing connection or open a new one with thundering-herd protection
-//	tenantDB, err := cache.GetOrOpen("tenant_42",
-//	    dbx.WithDbFolder("./tenants"),
-//	)
+//	// Use executes queries within a scoped handle, preventing mid-query eviction
+//	err := cache.Use("tenant_42", func(db *bun.DB) error {
+//	    _, err := db.NewSelect()...
+//	    return err
+//	}, dbx.WithDbFolder("./tenants"), dbx.WithPathSharding(true))
 //	if err != nil {
 //	    log.Fatal(err)
 //	}
 //
-//	// Close and evict a specific tenant when unneeded
+//	// Close and evict a specific tenant when unneeded (deferred if queries in-flight)
 //	_ = cache.Delete("tenant_42")
 //
 // # Nested Transactions

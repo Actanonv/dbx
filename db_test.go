@@ -310,4 +310,67 @@ func TestBunDialect_Mapping(t *testing.T) {
 	}
 }
 
+func TestDbFilePathSharded(t *testing.T) {
+	tmp := t.TempDir()
+
+	path1, err := DbFilePathSharded("tenant_123", tmp)
+	if err != nil {
+		t.Fatalf("DbFilePathSharded failed: %v", err)
+	}
+
+	// Verify path structure: tmp / xx / xx / tenant_123.db
+	rel, err := filepath.Rel(tmp, path1)
+	if err != nil {
+		t.Fatalf("filepath.Rel failed: %v", err)
+	}
+
+	parts := strings.Split(rel, string(filepath.Separator))
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 path components (<h1>/<h2>/<file>), got %d: %v", len(parts), parts)
+	}
+
+	if parts[2] != "tenant_123.db" {
+		t.Fatalf("expected filename tenant_123.db, got %s", parts[2])
+	}
+
+	// Verify idempotency
+	path2, err := DbFilePathSharded("tenant_123", tmp)
+	if err != nil {
+		t.Fatalf("second call failed: %v", err)
+	}
+	if path1 != path2 {
+		t.Fatalf("expected deterministic paths, got %s and %s", path1, path2)
+	}
+}
+
+func TestOpenDB_WithPathSharding(t *testing.T) {
+	tmp := t.TempDir()
+	tenantName := "sharded_tenant"
+
+	db, err := OpenDB(tenantName,
+		WithDbFolder(tmp),
+		WithDriverName(DriverSQLite),
+		WithPathSharding(true),
+	)
+	if err != nil {
+		t.Fatalf("OpenDB with path sharding failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.Ping(); err != nil {
+		t.Fatalf("ping failed: %v", err)
+	}
+
+	// Verify file exists on disk in sharded location
+	expectedPath, err := DbFilePathSharded(tenantName, tmp)
+	if err != nil {
+		t.Fatalf("DbFilePathSharded failed: %v", err)
+	}
+
+	if _, err := os.Stat(expectedPath); os.IsNotExist(err) {
+		t.Fatalf("expected database file to exist at %s", expectedPath)
+	}
+}
+
+
 

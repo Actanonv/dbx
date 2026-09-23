@@ -50,6 +50,7 @@ type Options struct {
 	connMaxIdleTime time.Duration
 	connMaxLifetime time.Duration
 	logQueries      bool
+	pathSharding    bool
 	onInit          func(*bun.DB) error
 }
 
@@ -74,6 +75,15 @@ func WithLog(log bool) OpenOptFn {
 func WithDbFolder(nme string) OpenOptFn {
 	return func(opt *Options) {
 		opt.dbFolder = filepath.Clean(nme)
+	}
+}
+
+// WithPathSharding enables or disables 2-level directory sharding based on SHA-256 hash of database name.
+// When enabled, SQLite database files are placed in <dbFolder>/<hash[0:2]>/<hash[2:4]>/<name>.db
+// to prevent inode saturation and filesystem directory performance degradation.
+func WithPathSharding(enabled bool) OpenOptFn {
+	return func(opt *Options) {
+		opt.pathSharding = enabled
 	}
 }
 
@@ -137,7 +147,13 @@ func BuildDSN(name string, opts ...OpenOptFn) (string, error) {
 	setOptions(&opt, opts...)
 	driver := DriverName(opt.driverName)
 	if IsSQLite(driver) {
-		dbFile, err := DbFilePath(name, opt.dbFolder)
+		var dbFile string
+		var err error
+		if opt.pathSharding {
+			dbFile, err = DbFilePathSharded(name, opt.dbFolder)
+		} else {
+			dbFile, err = DbFilePath(name, opt.dbFolder)
+		}
 		if err != nil {
 			return "", err
 		}

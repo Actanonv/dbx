@@ -2,6 +2,7 @@ package dbx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -184,3 +185,124 @@ func TestOpenDB_WithLog(t *testing.T) {
 		t.Fatalf("query failed with WithLog enabled: %v", err)
 	}
 }
+
+func TestCache_SingleflightErrorSharing(t *testing.T) {
+	tmp := t.TempDir()
+	dbName := "err_share_test"
+
+	c := NewCache(10 * time.Minute)
+	defer c.Close()
+
+	customErr := fmt.Errorf("custom schema initialization failure")
+	concurrency := 20
+	var wg sync.WaitGroup
+	errs := make([]error, concurrency)
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := c.GetOrOpen(dbName,
+				WithDbFolder(tmp),
+				WithDriverName(DriverSQLite),
+				WithOnInit(func(d *bun.DB) error {
+					// Simulate latency during initialization failure
+					time.Sleep(25 * time.Millisecond)
+					return customErr
+				}),
+			)
+			errs[idx] = err
+		}(i)
+	}
+
+	wg.Wait()
+
+	for i := 0; i < concurrency; i++ {
+		if errs[i] == nil {
+			t.Fatalf("goroutine %d expected error, got nil", i)
+		}
+		// Every single goroutine (both opener and waiters) must have customErr in its error chain
+		if !errors.Is(errs[i], customErr) {
+			t.Fatalf("goroutine %d error does not contain customErr: %v", i, errs[i])
+		}
+	}
+}
+
+func TestCache_UseConcurrentTransactions(t *testing.T) {
+	tmp := t.TempDir()
+	c := NewCache(10 * time.Minute)
+	defer c.Close()
+
+	tenantCount := 4
+	workersPerTenant := 5
+	insertsPerWorker := 10
+
+	// Initialize tables in all tenants
+	for i := 0; i < tenantCount; i++ {
+		tName := fmt.Sprintf("t_%d", i)
+		err := c.Use(tName, func(db *bun.DB) error {
+			_, err := db.ExecContext(context.Background(), "CREATE TABLE logs (worker INT, val INT)")
+			return err
+		}, WithDbFolder(tmp), WithDriverName(DriverSQLite))
+		if err != nil {
+			t.Fatalf("failed to init table for %s: %v", tName, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, tenantCount*workersPerTenant)
+
+	for tIdx := 0; tIdx < tenantCount; tIdx++ {
+		for wIdx := 0; wIdx < workersPerTenant; wIdx++ {
+			wg.Add(1)
+			go func(tenantID, workerID int) {
+				defer wg.Done()
+				tName := fmt.Sprintf("t_%d", tenantID)
+
+				for ins := 0; ins < insertsPerWorker; ins++ {
+					err := c.Use(tName, func(db *bun.DB) error {
+						ctx := context.Background()
+						tx, err := NewTransact(ctx, db)
+						if err != nil {
+							return err
+						}
+
+						return tx.Transaction(nil, func(txCtx context.Context) error {
+							_, err := tx.Db().ExecContext(txCtx, "INSERT INTO logs (worker, val) VALUES (?, ?)", workerID, ins)
+							return err
+						})
+					}, WithDbFolder(tmp), WithDriverName(DriverSQLite))
+
+					if err != nil {
+						errCh <- fmt.Errorf("tenant %d worker %d failed: %w", tenantID, workerID, err)
+						return
+					}
+				}
+			}(tIdx, wIdx)
+		}
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent transaction error: %v", err)
+	}
+
+	// Verify counts in each tenant
+	expectedRows := workersPerTenant * insertsPerWorker
+	for i := 0; i < tenantCount; i++ {
+		tName := fmt.Sprintf("t_%d", i)
+		var count int
+		err := c.Use(tName, func(db *bun.DB) error {
+			return db.NewSelect().Table("logs").ColumnExpr("COUNT(*)").Scan(context.Background(), &count)
+		}, WithDbFolder(tmp))
+		if err != nil {
+			t.Fatalf("failed to query count for %s: %v", tName, err)
+		}
+		if count != expectedRows {
+			t.Fatalf("tenant %s expected %d rows, got %d", tName, expectedRows, count)
+		}
+	}
+}
+

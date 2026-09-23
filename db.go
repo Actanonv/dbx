@@ -2,6 +2,8 @@ package dbx
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +31,30 @@ func DbFilePath(name, dbFolder string) (string, error) {
 		return "", fmt.Errorf("failed to create db directory (%s): %w", dir, err)
 	}
 
+	return filepath.Abs(dbFile)
+}
+
+// DbFilePathSharded converts a database name into a 2-level directory sharded absolute path
+// (e.g. <dbFolder>/e3/b0/<name>.db) based on the SHA-256 hash of the database name.
+// This prevents filesystem directory performance degradation when managing tens of thousands of tenant databases.
+func DbFilePathSharded(name, dbFolder string) (string, error) {
+	name = filepath.Clean(name)
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(filepath.Base(name), ext)
+	if ext == "" {
+		ext = ".db"
+	}
+
+	hash := sha256.Sum256([]byte(base))
+	hexStr := hex.EncodeToString(hash[:])
+
+	dbf := filepath.Clean(dbFolder)
+	shardedDir := filepath.Join(dbf, hexStr[0:2], hexStr[2:4])
+	if err := os.MkdirAll(shardedDir, 0755); err != nil {
+		return "", fmt.Errorf("failed to create sharded db directory (%s): %w", shardedDir, err)
+	}
+
+	dbFile := filepath.Join(shardedDir, base+ext)
 	return filepath.Abs(dbFile)
 }
 
