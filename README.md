@@ -1,157 +1,167 @@
 # dbx
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/actanonv/dbx/v2.svg)](https://pkg.go.dev/github.com/actanonv/dbx/v2)
-[![Go Report Card](https://goreportcard.com/badge/github.com/actanonv/dbx/v2)](https://goreportcard.com/report/github.com/actanonv/dbx/v2)
+[![Go Reference](https://pkg.go.dev/badge/github.com/actanonv/dbx/v3.svg)](https://pkg.go.dev/github.com/actanonv/dbx/v3)
+[![Go Report Card](https://goreportcard.com/badge/github.com/actanonv/dbx/v3)](https://goreportcard.com/report/github.com/actanonv/dbx/v3)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/actanonv/dbx)](https://golang.org)
 
-`dbx` is a Go package providing robust database connection management, connection pooling, multi-tenant caching, SQLite WAL optimization, and nested transaction handling. It is built on top of the [Bun ORM](https://bun.uptrace.dev/) and provides high-level abstractions for common database workflows.
+`dbx/v3` is a slim, zero-dependency Go `database/sql` toolkit for **PostgreSQL (`pgx`/`postgres`)**, **MySQL**, and **SQLite**. It provides driver-aware connection pool setup, SQLite WAL/sharding configuration, context-based nested `SAVEPOINT` transactions, and seamless [`sqlc`](https://sqlc.dev/) + [`squirrel`](https://github.com/Masterminds/squirrel) execution helpers.
+
+> **Looking for `v2` (Bun ORM + multi-tenant `Cache`)?**
+> `v2` remains available on the [`v2`](https://github.com/actanonv/dbx/tree/v2) branch and the `v2.2.0` tag (`go get github.com/actanonv/dbx/v2@v2.2.0`).
 
 ## Features
 
-- **Optimized SQLite Support**: Automatic configuration with WAL mode, `synchronous=NORMAL`, busy timeouts, in-memory temp stores, auto-creation of directories and files, and SQLite-tailored connection pooling.
-- **Multi-Driver Dialect Support**: Built-in support for SQLite (both `mattn/go-sqlite3` and pure-Go `modernc.org/sqlite`), PostgreSQL (`postgres` / `pgx`), MySQL, and Microsoft SQL Server (`mssql`).
-- **Connection Caching**: Thread-safe `Cache` with per-key double-checked locking (thundering-herd protection), background eviction of inactive connections, and manual single-tenant eviction (`Delete`).
-- **Lifecycle Initialization (`WithOnInit`)**: Safely execute caller-driven schema bootstrap (such as `schemagen` or custom DDL) inside the connection lock before queries or caching occur.
-- **Nested Transactions**: Stateful `Transact` manager supporting arbitrary levels of nested transactions using database savepoints with automatic panic recovery and rollback.
-- **Bun ORM Integration**: Returns standard `*bun.DB` instances and `bun.IDB` executors for query execution.
+- **Zero Third-Party Runtime Dependencies**: Uses only Go's standard library `database/sql`. Register your preferred SQL driver via blank import in your application.
+- **Multi-Driver Support**: Built-in support for PostgreSQL (`pgx`, `pgx/v5`, `postgres`), MySQL (`mysql`), and SQLite (`sqlite3`, `sqlite`).
+- **SQLite Optimization**: Auto-creates parent directories and database files, supports 2-level SHA-256 directory sharding (`WithPathSharding`), and configures WAL mode, `synchronous=NORMAL`, `busy_timeout=5000`, `foreign_keys=ON`, and `temp_store=MEMORY`.
+- **Nested Savepoint Transactions**: `DB.InTx` and `DB.InTxOpts` manage transaction lifecycles in `context.Context` with automatic `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` nesting, cancelled-context rollback safety, and panic rollback + re-panic.
+- **`sqlc` & `squirrel` Ready**: `DBTX` matches `sqlc`'s `database/sql` interface, `db.Conn(ctx)` automatically returns the active `*sql.Tx` or `*sql.DB`, and `dbx.Exec` / `dbx.Query` / `dbx.QueryRow` execute any `squirrel.Sqlizer` without importing `squirrel`.
 
 ## Installation
 
 ```bash
-go get github.com/actanonv/dbx/v2
+go get github.com/actanonv/dbx/v3
 ```
-
-## Breaking Changes in v2.0.0
-
-`dbx` v2.0.0 streamlines the package scope by focusing strictly on database connection pooling, multi-tenant caching, SQLite WAL optimization, and nested transactions:
-
-- **Decoupled Database Drivers**: SQLite drivers (`github.com/mattn/go-sqlite3` and `modernc.org/sqlite`) are no longer bundled as direct dependencies of `dbx`. Applications importing `dbx` should explicitly register their preferred database driver via a blank import (e.g. `_ "github.com/mattn/go-sqlite3"` or `_ "modernc.org/sqlite"`).
-- **Migration Engine Decoupled**: All embedded Goose migration APIs (`MigrateDB`, `MigrateUpTo`, `MigrateDown`, `RollbackMigration`, `MigrateDownTo`, `ResetMigrations`, `MigrationVersion`, `MigrationStatus`) and the `goose` dependency have been removed. Schema management is delegated to external tools or Go libraries (e.g. `schemagen`).
-- **`CreateDB` Removed**: `CreateDB`, `CreateOptions`, `CreateOptFn`, `WithSource`, and `WithSrcFolder` are removed. `OpenDB` now automatically creates parent directories and SQLite database files on demand.
-- **`WithOnInit` Lifecycle Hook**: To initialize schemas or bootstrap tables dynamically (e.g., inside `Cache.GetOrOpen`), use the new `WithOnInit(func(db *bun.DB) error)` option.
-- **Helper Utilities**: `BuildDSN(name, opts...)` and `DbFilePath(name, folder)` are now exported for DSN construction and path resolution.
 
 ## Quick Start
 
-### Opening a Database Connection
+### PostgreSQL (`pgx/v5/stdlib`), MySQL, or SQLite
 
-`dbx.OpenDB` handles driver-specific configurations, auto-creates parent folders/files for SQLite, and sets up connection pooling. Make sure to register your driver of choice in your application (e.g., `_ "github.com/mattn/go-sqlite3"` or `_ "modernc.org/sqlite"`):
+Register your chosen driver in your application:
 
 ```go
 import (
     "context"
     "log"
 
-    "github.com/actanonv/dbx/v2"
-    _ "github.com/mattn/go-sqlite3" // register driver in application
-    "github.com/uptrace/bun"
+    "github.com/actanonv/dbx/v3"
+    _ "github.com/jackc/pgx/v5/stdlib" // or _ "github.com/go-sql-driver/mysql", _ "github.com/mattn/go-sqlite3", _ "modernc.org/sqlite"
 )
 
-// Open a SQLite database (creates ./data/myapp.db if it doesn't exist and enables WAL)
-db, err := dbx.OpenDB("myapp", 
-    dbx.WithDriverName(dbx.DriverSQLite),
-    dbx.WithDbFolder("./data"),
-)
-if err != nil {
-    log.Fatal(err)
-}
-defer db.Close()
-```
+func main() {
+    ctx := context.Background()
 
-### Schema Initialization (`WithOnInit`)
-
-Use `WithOnInit` to run schema generation or custom DDL safely when a database is opened:
-
-```go
-db, err := dbx.OpenDB("myapp",
-    dbx.WithDriverName(dbx.DriverSQLite),
-    dbx.WithDbFolder("./data"),
-    dbx.WithOnInit(func(d *bun.DB) error {
-        _, err := d.ExecContext(context.Background(), `
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                email TEXT NOT NULL UNIQUE
-            );
-        `)
-        return err
-    }),
-)
-if err != nil {
-    log.Fatal(err)
-}
-defer db.Close()
-```
-
-### Using the Connection Cache (Multi-Tenancy)
-
-The `Cache` manages multiple database connections efficiently, which is ideal for multi-tenant applications:
-
-```go
-cache := dbx.NewCache(30 * time.Minute) // Inactive connections cleaned up after 30m
-defer cache.Close()
-
-// GetOrOpen acquires an existing connection or opens/creates a new one with thundering-herd protection
-db, err := cache.GetOrOpen("tenant_1", 
-    dbx.WithDbFolder("./tenants"),
-    dbx.WithOnInit(func(d *bun.DB) error {
-        // Run schemagen / initial schema bootstrap inside the cache lock
-        return bootstrapTenantSchema(d)
-    }),
-)
-if err != nil {
-    log.Fatal(err)
-}
-
-// Manually evict and close a tenant connection
-err = cache.Delete("tenant_1")
-```
-
-### Nested Transaction Management
-
-The `Transact` helper simplifies transaction management and supports nested savepoints:
-
-```go
-ctx := context.Background()
-tx, err := dbx.NewTransact(ctx, db)
-if err != nil {
-    log.Fatal(err)
-}
-
-err = tx.Transaction(nil, func(txCtx context.Context) error {
-    // Outer transaction operations using tx.Db()
-    _, err := tx.Db().NewInsert().Model(&item).Exec(txCtx)
+    // PostgreSQL (pgx)
+    pgDB, err := dbx.Open(ctx, "postgres://user:pass@localhost:5432/app?sslmode=disable",
+        dbx.WithDriverName(dbx.DriverPgx),
+        dbx.WithMaxOpenConns(25),
+    )
     if err != nil {
-        return err // Will trigger rollback
+        log.Fatal(err)
+    }
+    defer pgDB.Close()
+
+    // MySQL
+    myDB, err := dbx.Open(ctx, "user:pass@tcp(localhost:3306)/app?parseTime=true",
+        dbx.WithDriverName(dbx.DriverMySQL),
+    )
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer myDB.Close()
+
+    // SQLite (auto-creates ./data/app.db and enables WAL)
+    sqDB, err := dbx.Open(ctx, "app",
+        dbx.WithDriverName(dbx.DriverSQLite),
+        dbx.WithDbFolder("./data"),
+    )
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sqDB.Close()
+}
+```
+
+### Wrapping an Existing `*sql.DB` (e.g., `pgxpool`)
+
+```go
+sqlDB := stdlib.OpenDBFromPool(pool)
+db, err := dbx.Wrap(sqlDB, dbx.DriverPgx)
+```
+
+### Nested Transactions with `InTx` and `Conn(ctx)`
+
+```go
+err := db.InTx(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+    // Outer write using db.Conn(txCtx) or tx directly
+    if _, err := db.Conn(txCtx).ExecContext(txCtx, "INSERT INTO accounts(name) VALUES (?)", "main"); err != nil {
+        return err
     }
 
-    // Nested transaction (transparently backed by a savepoint)
-    return tx.Transaction(nil, func(nestedCtx context.Context) error {
-        _, err := tx.Db().NewInsert().Model(&order).Exec(nestedCtx)
-        return err
+    // Nested savepoint: if this returns an error, only the savepoint rolls back
+    _ = db.InTx(txCtx, func(spCtx context.Context, spTx *sql.Tx) error {
+        _, err := spTx.ExecContext(spCtx, "INSERT INTO audit_log(msg) VALUES (?)", "optional")
+        return err // rolling back here leaves the outer transaction intact
     })
+
+    return nil
 })
 ```
 
-## Configuration Options
+### Using `sqlc` and `squirrel` Together
 
-### Open Options (`OpenOptFn`)
-- `WithDriverName(name)`: Specify the database driver (default: `DriverSQLite`).
-- `WithDbFolder(path)`: Directory for SQLite database files (default: `./data`).
-- `WithOnInit(fn)`: Lifecycle hook `func(db *bun.DB) error` executed before returning/caching the connection.
-- `WithMaxOpenConns(n)`: Set maximum open connections.
-- `WithMaxIdleConns(n)`: Set maximum idle connections.
-- `WithConnMaxIdleTime(d)`: Set maximum idle connection duration.
-- `WithConnMaxLifetime(d)`: Set maximum connection lifetime.
-- `WithLog(bool)`: Enable verbose SQL query logging via `bundebug`.
+Configure `sqlc` with `sql_package: "database/sql"` so `Queries` accepts `dbx.DBTX` and `*sql.Tx`:
 
-### Helper Utilities
-- `BuildDSN(name, opts...)`: Construct fully resolved DSN string including recommended SQLite WAL pragmas.
-- `DbFilePath(name, folder)`: Resolve absolute `.db` path and ensure parent directories exist.
-- `TableExists(ctx, db, tableName)`: Check if a table exists across SQLite, PostgreSQL, or MySQL.
+```go
+// sqlc.yaml:
+// sql:
+//   - engine: postgresql
+//     gen:
+//       go:
+//         sql_package: "database/sql"
+
+err := db.InTx(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+    // 1. sqlc queries bound to the active transaction
+    q := dbgen.New(db.Conn(txCtx)) // or queries.WithTx(tx)
+    user, err := q.GetUser(txCtx, userID)
+    if err != nil {
+        return err
+    }
+
+    // 2. Dynamic squirrel query sharing the exact same transaction
+    psql := sq.StatementBuilder.PlaceholderFormat(sq.Dollar) // use sq.Question for MySQL / SQLite
+    stmt := psql.Update("users").Set("last_seen_at", time.Now()).Where(sq.Eq{"id": user.ID})
+
+    _, err = dbx.Exec(txCtx, db.Conn(txCtx), stmt)
+    return err
+})
+```
+
+## Important Pitfalls
+
+- **SQLite connection limit (`MaxOpenConns=1`)**: Inside `InTx` / `InTxOpts`, always execute queries via `tx` or `db.Conn(txCtx)`. Calling `db.ExecContext` directly on the `*DB` pool while a transaction is open on SQLite will deadlock waiting for the single pool connection.
+- **Nested `InTxOpts`**: When `InTxOpts` is called inside an already-active transaction, it creates a `SAVEPOINT` and **ignores `opts`**; savepoints inherit the outer transaction's isolation level and read-only mode.
+- **Panics**: If a callback panics inside `InTx` / `InTxOpts`, `dbx` rolls back the savepoint or transaction and **re-panics** the original value.
+- **`sqlc` package mode**: Use `sql_package: "database/sql"` in `sqlc.yaml` (works across PostgreSQL via `pgx/v5/stdlib`, MySQL, and SQLite). `sql_package: "pgx/v5"` generates `pgx.Tx` signatures that are not `*sql.Tx`.
+
+## Breaking Changes from v2 to v3
+
+- **Module path**: `github.com/actanonv/dbx/v3`.
+- **Bun ORM removed**: `*bun.DB` / `bun.IDB` / `bundebug` replaced by `*dbx.DB`, `dbx.DBTX`, and `*sql.Tx`.
+- **Multi-tenant `Cache` removed**: `Cache`, `NewCache`, and `Transact` (`NewTransact`) are removed. Use `v2` (`v2.2.0`) if you need per-tenant SQLite connection caching.
+- **API renames**:
+  - `OpenDB(dsn, opts...)` → `Open(ctx, dsn, opts...)` returning `*dbx.DB`.
+  - `OpenOptFn` → `Option`.
+  - `WithOnInit(func(*bun.DB) error)` → `WithOnInit(func(context.Context, *DB) error)`.
+  - `WithLog` removed.
+  - `TableExists(ctx, db, tableName)` → `db.TableExists(ctx, tableName)` or `dbx.TableExists(ctx, db, driver, tableName)`.
+  - `Transact.Transaction` → `db.InTx` / `db.InTxOpts` (panics now roll back and re-panic instead of returning an error).
+
+## Running Tests
+
+Root unit tests use only the Go standard library (`database/sql/driver` stubs) so the core module stays dependency-free:
+
+```bash
+go test -race ./...
+```
+
+Real SQLite integration tests (`mattn/go-sqlite3` and `modernc.org/sqlite`) live in the nested [`tests/`](tests/) module:
+
+```bash
+(cd tests && go test -race ./...)
+```
 
 ## License
 
 [MIT](LICENSE)
-
-
